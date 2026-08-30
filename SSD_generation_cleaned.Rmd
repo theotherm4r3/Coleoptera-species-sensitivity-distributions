@@ -1,0 +1,1193 @@
+---
+title: "SSD Generation - Standardized"
+output:
+  html_document:
+    df_print: paged
+---
+
+##Loading Libraries
+
+```{r libraries}
+library(readxl)
+library(writexl)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(gridExtra)
+library(ggrepel)
+library(patchwork)
+library(ssdtools)
+library(openxlsx)
+library(patchwork)
+library(ggpubr)
+library(stringr)
+
+```
+
+##Helper Functions
+
+```{r helper-functions}
+#function to get geometric mean
+geo_mean <- function(data){
+  exp(mean(log(data[data > 0]), na.rm = TRUE))
+}
+
+#setting up family color coding
+beetle_families <- c(
+  "Curculionidae",
+  "Coccinellidae",
+  "Chrysomelidae",
+  "Tenebrionidae",
+  "Ptinidae",
+  "Anthribidae",
+  "Bostrichidae",
+  "Bostrychidae",
+  "Bruchidae",
+  "Cerambycidae",
+  "Dermestidae",
+  "Derodontidae",
+  "Nitidulidae",
+  "Silphidae",
+  "Silvanidae",
+  "Staphylinidae"
+)
+
+n <- length(beetle_families)
+
+#make colors for families
+family_colors <- setNames(
+  grDevices::hcl(
+    h = seq(15, 375, length.out = n + 1)[- (n + 1)], #even spacing of colors
+    c = 100,  #high chroma
+    l = rep(c(40, 70), length.out = n) #dark/light alternation
+  ),
+  beetle_families
+)
+
+#function to calculate breaks for log scale
+log_breaks <- function(min_x, max_x, step = 2) {
+  rng <- range(log10(c(min_x, max_x)))
+  10^(seq(from = floor(rng[1]), to = ceiling(rng[2]), by = step))
+}
+
+#function to make an SSD
+#need to input data in the format:
+#Chemical (insecticide class), Species, Conc (LD/LC50), Group (Family), Units
+gen_ssd <- function(data, title, units, min_species, min_LD50, min_x, max_x, LD_or_LC50){
+  if(nrow(data) < min_species){
+    message(paste0("Less than ", min_species, " species for ", title, " (", units, ") - not generating SSD"))
+    return(NULL) #exit function and return NULL
+  }
+  
+  message("++ Generating ", title, " (", units, ") ++")
+  
+  #fitting default 6 distributions
+  fits <- ssd_fit_dists(data)
+
+  #plot ssds
+  autoplot(fits)
+  
+  #assessing goodness of fit
+  goodness_of_fit <- ssd_gof(fits, wt = TRUE)
+  
+  #model-averaged HC05
+  set.seed(99)
+  hc05 <- ssd_hc(fits, proportion = 0.05, ci = TRUE)
+  print(hc05)
+  
+  #model-averaged HC25
+  set.seed(99)
+  hc25 <- ssd_hc(fits, proportion = 0.25, ci = TRUE)
+  print(hc25)
+  
+  #model-averaged HC25
+  set.seed(99)
+  hc95 <- ssd_hc(fits, proportion = 0.95, ci = TRUE)
+  print(hc95)
+  
+  
+  #save HC5 and HC25
+  hc_table <- bind_rows(
+    hc05 %>% mutate(HC = "HC05"),
+    hc25 %>% mutate(HC = "HC25"),
+    hc95 %>% mutate(HC = "HC95")
+  ) %>%
+  mutate(
+      title = title,
+      units = units
+  )
+  
+  #model-averaged HC05 with stats (???)
+  pred <- predict(fits, ci = TRUE)
+
+  #function to make SSD figure
+  theme_set(theme_bw())
+  p <- ssd_plot(data, pred,
+                color = "Group", shape = "PestBeneficial", label = "Species", label_size = 2,
+                xlab = units, ribbon = TRUE, hc = NULL,
+  ) +
+    scale_x_continuous(
+      name = paste0(units),
+      limits = c(min_x, max_x),
+      breaks = log_breaks(min_x, max_x, step = 2),
+      labels = scales::label_scientific(digits = 1)
+    ) +
+    coord_trans(x = "log10") +
+    ggtitle(title) + 
+    scale_colour_ssd() +
+    scale_color_manual(values = family_colors) +
+    labs(
+      shape  = "Pest or Beneficial",
+      colour = "Family"
+    ) +
+    scale_shape_manual(
+      values = c(
+        "beneficial" = 16,
+        "pest" = 17
+      )
+    ) +
+    theme(
+      plot.title = element_text(
+        size = 10,
+        margin = margin(t = 5, r = 5, b = 5, l = 5)
+      ),
+      panel.grid = element_blank(),
+      axis.title.x = element_text(size = 8),
+      axis.title.y = element_text(size = 8),
+      legend.title = element_text(size = 8),
+      legend.text  = element_text(size = 6),
+      legend.position = c(0.02, 1),          #anchor at top left
+      legend.justification = c(0, 1), 
+      legend.background = element_rect(fill = alpha("white", 0)),
+      legend.key.height = unit(0.3, "cm"),
+      legend.spacing.y   = unit(0.001, "cm"),
+    ) 
+  
+    #only add a vertical line if there is a standardizing LD50
+    if (!is.na(min_LD50)) {
+      p <- p + geom_vline(xintercept = min_LD50,
+                        color = "black",
+                        linetype = "dashed",
+                        size = 0.5)
+    }
+
+  
+  return(list(
+    plot = p,
+    hc   = hc_table,
+    gof  = goodness_of_fit
+  ))
+    
+}
+
+#function to get data for specific insecticide class and unit in format for ssd generation
+# NOTE:
+  #data is combined_geomeans dfs
+  #insecticide is the insecticide class,
+  #unit is either honeybee_equivalents or earthworm_equivalents
+
+get_formatted_data <- function(data, insecticide, unit_col_name) {
+  
+  # convert unit col to numeric to make any text go to na
+  data[[unit_col_name]] <- as.numeric(data[[unit_col_name]])
+  
+  filtered_data <- data %>%
+    filter(insecticide_class == insecticide) %>% #only get correct insecticide class
+    filter(!is.na(.data[[unit_col_name]])) %>% #drop any na values for the type of exposure
+    mutate(
+      Chemical = insecticide_class,
+      Species = common_name,
+      Conc = .data[[unit_col_name]],
+      Group = family,
+      Units = unit_col_name,
+      PestBeneficial = pest_beneficial
+    ) %>%
+    select(Chemical, Species, Conc, Group, Units, PestBeneficial)
+  
+  return(filtered_data)
+}
+```
+
+##Preparing Data
+```{r load-data}
+#data sheet info
+tox_data_path <- "Raw data 1 - Beetle toxicity data.csv"
+bee_data_path <- "Raw data 2 - Honeybee, parasitic wasp, ladybird beetle, and ground beetle toxicity data.csv"
+
+#upload data
+tox_data <- read.csv(tox_data_path)
+bee_data <- read.csv(bee_data_path)
+
+#convert numeric columns to numbers
+tox_data$mean_weight_g<-as.numeric(tox_data$mean_weight_g)
+tox_data$LC50_ng.cm.2<-as.numeric(tox_data$LC50_ng.cm.2)
+tox_data$LD50_ng.insect<-as.numeric(tox_data$LD50_ng.insect)
+tox_data$LD50_ng.g.insect<-as.numeric(tox_data$LD50_ng.g.insect)
+
+bee_data$LD50..ug.g.<-as.numeric(bee_data$LD50..ug.g.)
+
+#clean/standardize strings
+tox_data <- tox_data %>%
+  mutate(chemical = str_squish(str_to_lower(chemical)))
+bee_data <- bee_data %>%
+  mutate(Insecticide = str_squish(str_to_lower(Insecticide)))
+tox_data <- tox_data %>%
+  mutate(lifestage = str_squish(str_to_lower(lifestage)))
+tox_data <- tox_data %>%
+  mutate(exposure_type = str_squish(str_to_lower(exposure_type)))
+tox_data <- tox_data %>%
+  mutate(insecticide_class = str_squish(str_to_lower(insecticide_class)))
+tox_data <- tox_data %>%
+  mutate(insecticide_subclass = str_squish(str_to_lower(insecticide_subclass)))
+tox_data <- tox_data %>%
+  mutate(
+    scientific_name = str_squish(str_to_lower(scientific_name)),  
+    scientific_name = str_to_sentence(scientific_name)            
+  )
+tox_data <- tox_data %>%
+  mutate(common_name = str_squish(str_to_lower(common_name)))
+
+#add new col for non-adult --> larva
+tox_data <- tox_data %>%
+  mutate(lifestage_updated = if_else(lifestage == "adult",
+                                     "adult",
+                                     "larva"))
+```
+
+##Get data summary statistics
+
+```{r load-data}
+#view data
+head(tox_data)
+head(bee_data)
+
+#summarize data
+summary(tox_data)
+summary(bee_data)
+
+#Get species per lifestage, subclass, and exposure type
+species_per_class_and_exposure_type <- tox_data %>%
+  group_by(insecticide_class, exposure_type, lifestage_updated) %>%
+  summarise(
+    num_ais = n_distinct(chemical),
+    num_species = n_distinct(scientific_name),
+    num_data_points = n()
+  )
+
+#get species per AI, lifestage, and exposure type
+species_per_ai <- tox_data %>%
+  group_by(chemical, lifestage, exposure_type) %>%
+  summarise(
+        num_species = n_distinct(scientific_name),
+        num_data_points = n()
+  )
+
+```
+
+##Constant parameters
+
+```{r constants}
+target_classes <- c("carbamate", "neonicotinoid", "organophosphate", "pyrethroid")
+
+my_width <- 15
+my_height <- 8
+my_res <- 350
+
+my_min_x <- 0.000001
+my_max_x <-1000000000
+
+my_min_species <- 6
+
+my_output_folder <- "C:/Users/marga/OneDrive/Desktop/ENTM_honors/writing/post_thesis_writing/manuscripts/analyses_clean"
+
+
+tox_data <- tox_data %>%
+  filter(insecticide_subclass != "cyano") #REMOVE CYANO NEONICS
+
+```
+
+## FUNCTION - Standardized SSDs
+
+```{r standardization-topical-ng/g}
+
+#unit can be ng/g, ng/insect, ng/cm2
+#unit_of_standardization is ng/g or ng/g (NOT NG/CM2)
+#subclass is "" for no subclass and the name of the subclass otw
+#target_classes is a list of the insecticide classes to analyze
+#width and height in unit cm
+#standard data assumed to be ug/g, not ng/g
+gen_standardized_SSD <- function(target_data, standard_data, target_lifestage, target_exposure_type, target_data_col, standard_data_col, unit, unit_of_standardization, target_subclass, target_classes, min_x, max_x, in_width, in_height, in_res, min_species, output_folder){
+  
+  #get units to not have / for file name
+  if(unit == "ng/g"){
+    paste_friendly_unit <- "ng_g"
+    
+  }else if(unit == "ng/insect") {
+    paste_friendly_unit <- "ng_insect"
+  }else if(unit == "ng/cm2"){
+    paste_friendly_unit <- "ng_cm2"
+  }else{
+    return("invalid units")
+  }
+  
+  if(unit_of_standardization == "ng/g"){
+    paste_friendly_unit_standard <- "ng_g"
+    
+  }else if(unit_of_standardization == "ng/insect") {
+    paste_friendly_unit_standard <- "ng_insect"
+  }
+  
+  if(target_subclass == ""){
+      header <- paste0("standardized_", target_exposure_type, "_", paste_friendly_unit, "_", target_lifestage, "_", paste_friendly_unit_standard)
+  }else{
+      header <- paste0("standardized_", target_exposure_type, "_", paste_friendly_unit, "_", target_lifestage, "_", target_subclass, "_", paste_friendly_unit_standard)
+  }
+  
+  #filter for target_lifestage and exposure type
+  filtered_target_data <- target_data %>%
+  filter(lifestage_updated == target_lifestage, exposure_type == target_exposure_type) %>%
+  drop_na(!!sym(target_data_col)) #drop any no data rows
+  
+  #filter for target_subclass (conditionally)
+  if(target_subclass != ""){
+    filtered_target_data <- filtered_target_data %>%
+      filter(insecticide_subclass == target_subclass)
+    
+    #check if there is not enough data for the subclass; terminate if so
+    n_species <- n_distinct(filtered_target_data$scientific_name)
+    
+    if(n_species < min_species){
+      message(paste0("Less than ", min_species, " species for ", target_subclass))
+      return()
+    }
+  }
+  
+  timestamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
+  output_folder <- file.path(getwd(), paste0(header, "_", timestamp))
+  dir.create(output_folder, recursive = TRUE)
+  output_folder <- paste0(output_folder, "/")
+  
+  message(paste0("Started running ", output_folder))
+
+  #calculate geometric mean for each species and AI
+  geometric_filtered_target_data <- filtered_target_data %>% 
+    group_by(scientific_name, chemical) %>%
+    summarize(
+          geomean_tox_val = geo_mean(!!sym(target_data_col)),
+          insecticide_class = first(insecticide_class),
+          insecticide_subclass = first(insecticide_subclass),
+          common_name = first(common_name),
+          family = first(family),
+          pest_beneficial = first(pest_beneficial),
+          weight_g = mean(mean_weight_g, na.rm = TRUE), 
+          n = sum(!is.na(!!sym(target_data_col))) #count # of species in each geomean
+    )
+  
+  #convert honeybee data to LD50 ng/g or LD50 ng/insect
+  if(unit_of_standardization == "ng/g"){
+      standard_data_formatted <- bee_data %>%
+        mutate(
+          converted_standard_tox_val =  (!!sym(standard_data_col)) * 1000, #concert from ug/g to ng/g
+          chemical = `Insecticide`
+        )
+  }else if(unit_of_standardization == "ng/insect"){
+     standard_data_formatted <- bee_data %>%
+        mutate(
+          converted_standard_tox_val = (!!sym(standard_data_col)) * 1000 * 0.128, #concert from ug/g to ng/g, then to ng/insect (assume bee weight 0.128)
+          chemical = `Insecticide`
+        )
+  }
+  
+  #combine coleoptera and honeybee data
+  #join left preserves all rows from left table (adult coleoptera data)
+  combined_data <- left_join(geometric_filtered_target_data, standard_data_formatted, by = "chemical")
+  
+  #find coleopteran rows that didn't have a honeybee value
+  dropped_rows <- combined_data %>%
+    filter(is.na(converted_standard_tox_val))
+  
+  #save dropped topical data
+  write.csv(
+    dropped_rows,
+    file = paste0(output_folder, paste0(header, "_dropped_values.csv")),
+    row.names = FALSE
+  )
+  
+  #find lowest LD50 in each class for honeybees
+  min_standard_values <- combined_data %>% 
+    group_by(insecticide_class) %>%
+    slice_min(converted_standard_tox_val, with_ties = FALSE)
+  
+  #View(min_standard_values)
+  
+  #add the lowest bee LD50 + label to combined_data
+  combined_data <- combined_data %>%
+  left_join(min_standard_values %>%
+              select(min_standard_val = converted_standard_tox_val, 
+                     min_standard_ai = chemical), 
+              by = "insecticide_class")
+  
+  #remove rows where there is no honeybee data
+  #then calculate honeybee equivalents for each species/AI value
+  combined_data <- combined_data %>%
+    filter(!is.na(converted_standard_tox_val)) %>%
+    mutate(
+      standardized_val = geomean_tox_val  * (min_standard_val / converted_standard_tox_val)
+    )
+  
+  #save standardized data
+  write.csv(
+    combined_data,
+    file = paste0(output_folder, paste0(header, "_standardized_values.csv")),
+    row.names = FALSE
+  )
+  
+  #calculate geometric mean of all tox values (at this point, honeybee equivalents)
+  #per species (so taking geometric mean of all active ingredients per species)
+  standardized_combined_geomeans <- combined_data %>%
+    group_by(scientific_name, insecticide_class) %>%
+    summarise(
+      common_name = first(common_name),
+      family = first(family),
+      pest_beneficial = first(pest_beneficial),
+      insecticide_class = first(insecticide_class),
+      geomean_raw = geo_mean(geomean_tox_val),
+      geomean_standardized = geo_mean(standardized_val),
+      standard_ai = first(min_standard_ai),
+      standard_ai_val = first(min_standard_val),
+      geomean_AI_n = n(),
+      n_data_points = sum(n), #add up # of data points that were in all of the geomeans for each species and AI
+        .groups = "drop"
+    ) %>%
+    group_by(insecticide_class) %>%
+    mutate(
+      rank_equiv = rank(geomean_standardized),
+      rank_raw = rank(geomean_raw)
+    ) %>%
+    ungroup()
+  
+  #save final topical data
+  write.csv(
+    standardized_combined_geomeans,
+    file = paste0(output_folder, paste0(header, "_final_values.csv")),
+    row.names = FALSE
+  )
+  
+  #initialize empty list for plots
+  plots <- list()
+  
+  #initialize empty list for HC5/25 stats
+  hc_results <- list()
+  
+  #initialize empty list for GOF stats
+  gof_results <- list()
+  
+  #make plots
+  for(class in target_classes){
+    
+    reference_ai <- standardized_combined_geomeans$standard_ai[standardized_combined_geomeans$insecticide_class == class][1]
+    
+    reference_ai_LD50 <- standardized_combined_geomeans$standard_ai_val[standardized_combined_geomeans$standard_ai == reference_ai][1]
+    
+    #make x axis units
+    if(target_exposure_type == "topical"){
+        x_axis_unit <- ifelse(unit_of_standardization == "ng/g", paste0("LD50 (ng ", reference_ai, "/g insect)"), paste0("LD50 (ng ", reference_ai, "/insect)"))
+        conc_or_dose <- "Dose"
+    }else if(target_exposure_type == "surface contact"){
+        x_axis_unit <- paste0("LC50 (ng ", reference_ai, "/cm2)")
+        conc_or_dose <- "Concentration"
+    }
+    
+    #get ssd + data
+    result <- gen_ssd(get_formatted_data(standardized_combined_geomeans, class, "geomean_standardized"), #data col name
+                              ifelse(target_subclass == "", #title of plot
+                                     paste0("Standardized ", target_exposure_type, " toxicity of ", class, "s to ", target_lifestage, " beetles"),
+                                     paste0("Standardized ", target_exposure_type, " toxicity of ", target_subclass, " ", class, "s to ", target_lifestage, " beetles")),
+                              x_axis_unit, #x axis unit
+                              min_species, #min number of species
+                              reference_ai_LD50, #value of AI used to standardize
+                              min_x,
+                              max_x,
+                              conc_or_dose)
+    if(!is.null(result)){
+      plots[[class]] <- result$plot
+      gof_results[[paste0("standardized_", class)]] <- result$gof #need to be <31 chars for excel sheet
+      hc_results[[paste0(header, "_", class)]] <- result$hc
+    }
+  }
+  result
+  
+  #save/print plots
+  for(class in target_classes){
+    if(!is.null(plots[[class]])){
+      tiff(paste0(output_folder, header, "_", class, ".png"), width = in_width, height = in_height, units = "cm", res = in_res)
+      print(plots[[class]])
+      dev.off()
+      ggsave(paste0(output_folder, header, "_", class, ".pdf"), plot = plots[[class]], width = in_width, height = in_height)
+    }
+   }
+  
+  #save all HC5s and HC25s to a csv
+  
+  # bind all HC results into a single dataframe
+  hc_results_df <- bind_rows(hc_results)
+  gof_results_df <- bind_rows(gof_results)
+  
+  # create a flat copy
+  hc_results_df_flat <- hc_results_df
+  
+  # flatten list-columns
+  hc_results_df_flat[] <- lapply(hc_results_df_flat, function(col) {
+    if (is.list(col)) {
+      sapply(col, function(x) paste(x, collapse = ";"))
+    } else {
+      col
+    }
+  })
+  
+  # save to CSV
+  write.csv(
+    hc_results_df_flat,
+    file = paste0(output_folder, paste0(header, "_HC5_HC25_full_results.csv")),
+    row.names = FALSE
+  )
+  
+  # create a workbook
+  wb <- createWorkbook()
+  
+  #loop through all GOF results
+  for(ssd_name in names(gof_results)){
+    gof_df <- gof_results[[ssd_name]]
+  
+    # flatten list-columns if needed
+    gof_df[] <- lapply(gof_df, function(col) {
+      if(is.list(col)) sapply(col, function(x) paste(x, collapse = ";")) else col
+    })
+  
+    # Add a worksheet using the SSD name (make sure sheet name ≤ 31 chars)
+    sheet_name <- substr(ssd_name, 1, 31)
+    addWorksheet(wb, sheet_name)
+  
+    # write GOF data
+    writeData(wb, sheet_name, gof_df)
+  }
+  
+  # save workbook
+  saveWorkbook(wb,
+               file = paste0(output_folder, paste0(header, "_SSD_GOF_results.xlsx")),
+               overwrite = TRUE)
+  
+    
+  message(paste0("Fininshed running ", target_lifestage, " ", target_exposure_type, " (", unit, ")  standardized in ", paste_friendly_unit_standard, " SSD generation"))
+ message(paste0("Header: ", header))
+  
+}
+
+```
+
+## FUNCTION - Unstandardized SSDs
+
+```{r unstandardized-function}
+
+gen_unstandardized_SSD <- function(target_data, target_lifestage, target_exposure_type, target_data_col, unit, single_ai, target_subclass, target_classes, min_x, max_x, in_width, in_height, in_res, min_species, output_folder){
+  
+  #get units to not have / for file name
+  if(unit == "ng/g"){
+    paste_friendly_unit <- "ng_g"
+  }else if(unit == "ng/insect") {
+    paste_friendly_unit <- "ng_insect"
+  }else if(unit == "ng/cm2"){
+    paste_friendly_unit <- "ng_cm2"
+  }else{
+    return("invalid units")
+  }
+  
+  #set up standard header
+  if(target_subclass == ""){
+      header <- paste0("unstandardized_", target_exposure_type, "_", paste_friendly_unit, "_", target_lifestage)
+  }else{
+      header <- paste0("unstandardized_", target_exposure_type, "_", paste_friendly_unit, "_", target_lifestage, "_", target_subclass)
+  }
+  
+  #add single ai name if present
+  if(!is.na(single_ai)){
+    header <- paste0(header, "_", single_ai)
+  }
+
+  #filter for target_lifestage and exposure type
+  filtered_target_data <- target_data %>%
+  filter(lifestage_updated == target_lifestage, exposure_type == target_exposure_type) %>%
+  drop_na(!!sym(target_data_col)) #drop any no data rows
+  
+  #filter for target_subclass (if there is one)
+  if(target_subclass != ""){
+    filtered_target_data <- filtered_target_data %>%
+      filter(insecticide_subclass == target_subclass)
+    
+    #check if there is not enough data for the subclass; terminate if so
+    n_species <- n_distinct(filtered_target_data$scientific_name)
+    if(n_species < min_species){
+      message(paste0("Less than ", min_species, " species for ", target_subclass))
+      return()
+    }
+  }
+  
+  #create output folder
+  timestamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
+  output_folder <- file.path(getwd(), paste0(header, "_", timestamp))
+  dir.create(output_folder, recursive = TRUE)
+  output_folder <- paste0(output_folder, "/")
+  
+  message(paste0("Started running ", output_folder))
+
+  #calculate geometric mean for each species and AI
+  geometric_filtered_target_data <- filtered_target_data %>% 
+    group_by(scientific_name, chemical) %>%
+    summarize(
+          geomean_tox_val = geo_mean(!!sym(target_data_col)),
+          insecticide_class = first(insecticide_class),
+          insecticide_subclass = first(insecticide_subclass),
+          common_name = first(common_name),
+          family = first(family),
+          pest_beneficial = first(pest_beneficial),
+          weight_g = mean(mean_weight_g, na.rm = TRUE), 
+          n = sum(!is.na(!!sym(target_data_col))) #count # of species in each geomean
+    )
+
+  #calculate geometric mean per species (so taking geometric mean of all active ingredients per species)
+  combined_geomeans <- geometric_filtered_target_data %>%
+    group_by(scientific_name, insecticide_class) %>%
+    summarise(
+      common_name = first(common_name),
+      family = first(family),
+      pest_beneficial = first(pest_beneficial),
+      insecticide_class = first(insecticide_class),
+      geomean_raw = geo_mean(geomean_tox_val),
+      geomean_AI_n = n(),
+      n_data_points = sum(n), #add up # of data points that were in all of the geomeans for each species and AI
+        .groups = "drop"
+    ) %>%
+    group_by(insecticide_class) %>%
+    mutate(
+      rank_raw = rank(geomean_raw)
+    ) %>%
+    ungroup()
+  
+  #save final topical data
+  write.csv(
+    combined_geomeans,
+    file = paste0(output_folder, paste0(header, "_final_values.csv")),
+    row.names = FALSE
+  )
+  
+  #initialize empty list for plots
+  plots <- list()
+  
+  #initialize empty list for HC5/25 stats
+  hc_results <- list()
+  
+  #initialize empty list for GOF stats
+  gof_results <- list()
+  
+  #make plots
+  for(class in target_classes){
+    
+    #make x axis units
+    if(target_exposure_type == "topical"){
+        x_axis_unit <- paste0("LD50 (", unit, ")")
+        conc_or_dose <- "Dose"
+    }else if(target_exposure_type == "surface contact"){
+        x_axis_unit <- paste0("LC50 (", unit, ")")
+        conc_or_dose <- "Concentration"
+    }
+    
+    #get ssd + data
+    result <- gen_ssd(
+      get_formatted_data(combined_geomeans, class, "geomean_raw"), #data col name
+              ifelse(single_ai != "",
+                paste0("Unstandardized ", target_exposure_type, " toxicity of ", single_ai, " to ", target_lifestage, " beetles"),
+                  ifelse(target_subclass == "",
+                    paste0("Unstandardized ", target_exposure_type, " toxicity of ", class, "s to ", target_lifestage, " beetles"),
+                    paste0("Unstandardized ", target_exposure_type, " toxicity of ", target_subclass, " ", class, "s to ", target_lifestage, " beetles")
+                  )
+              ),
+              x_axis_unit, #x axis unit
+                              min_species, #min number of species
+                              NA, #value of AI used to standardize -- NA here since no standardization
+                              min_x,
+                              max_x,
+                              conc_or_dose)
+    if(!is.null(result)){
+      plots[[class]] <- result$plot
+      gof_results[[paste0(class)]] <- result$gof #need to be <31 chars for excel sheet
+      hc_results[[paste0(header, "_", class)]] <- result$hc
+    }
+  }
+  result
+  
+  #save/print plots
+  for(class in target_classes){
+    if(!is.null(plots[[class]])){
+      tiff(paste0(output_folder, header, "_", class, ".png"), width = in_width, height = in_height, units = "cm", res = in_res)
+      print(plots[[class]])
+      dev.off()
+      ggsave(paste0(output_folder, header, "_", class, ".pdf"), plot = plots[[class]], width = in_width, height = in_height)
+    }
+   }
+  
+  #save all HC5s and HC25s to a csv
+  
+  # bind all HC results into a single dataframe
+  hc_results_df <- bind_rows(hc_results)
+  gof_results_df <- bind_rows(gof_results)
+  
+  # create a flat copy
+  hc_results_df_flat <- hc_results_df
+  
+  # flatten list-columns
+  hc_results_df_flat[] <- lapply(hc_results_df_flat, function(col) {
+    if (is.list(col)) {
+      sapply(col, function(x) paste(x, collapse = ";"))
+    } else {
+      col
+    }
+  })
+  
+  # save to CSV
+  write.csv(
+    hc_results_df_flat,
+    file = paste0(output_folder, paste0(header, "_HC5_HC25_full_results.csv")),
+    row.names = FALSE
+  )
+  
+  # create a workbook
+  wb <- createWorkbook()
+  
+  # loop through all GOF results
+  for(ssd_name in names(gof_results)){
+    gof_df <- gof_results[[ssd_name]]
+  
+    # flatten list-columns if needed
+    gof_df[] <- lapply(gof_df, function(col) {
+      if(is.list(col)) sapply(col, function(x) paste(x, collapse = ";")) else col
+    })
+  
+    # add a worksheet using the SSD name (make sure sheet name ≤ 31 chars)
+    sheet_name <- substr(ssd_name, 1, 31)
+    addWorksheet(wb, sheet_name)
+  
+    # write GOF data
+    writeData(wb, sheet_name, gof_df)
+  }
+  
+  # save workbook
+  saveWorkbook(wb,
+               file = paste0(output_folder, paste0(header, "_SSD_GOF_results.xlsx")),
+               overwrite = TRUE)
+  
+  message(paste0("Fininshed running ", target_lifestage, " ", target_exposure_type, " SSD generation"))
+  message(paste0("Header: ", header))
+  
+}
+
+```
+
+##Plotting (with function)
+
+```{r plotting-with-function}
+
+###STANDARDIZED COMBINED
+#topical (ng/g) standardized with ng/g
+gen_standardized_SSD(tox_data, #beetle data
+                     bee_data, #bee data (standardization)
+                     "adult", #lifestage
+                     "topical", #exposure type
+                     "LD50_ng.g.insect", #beetle data col
+                     "LD50..ug.g.",  #bee data col; should stay the same
+                     "ng/g", #unit of graph
+                     "ng/g", #unit of standardization
+                     "",  #subclass
+                     target_classes, #insecticide classes
+                     my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+
+# #topical (ng/insect) standardized with ng/insect
+# gen_standardized_SSD(tox_data, #beetle data
+#                      bee_data, #bee data (standardization)
+#                      "adult", #lifestage
+#                      "topical", #exposure type
+#                      "LD50_ng.insect", #beetle data col
+#                      "LD50..ug.g.",  #bee data col; should stay the same
+#                      "ng/insect", #unit of graph
+#                      "ng/insect", #unit of standardization
+#                      "",  #subclass
+#                      target_classes, #insecticide classes
+#                      my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+
+#surface contact standardized with ng/g
+gen_standardized_SSD(tox_data, #beetle data
+                     bee_data, #bee data (standardization)
+                     "adult", #lifestage
+                     "surface contact", #exposure type
+                     "LC50_ng.cm.2", #beetle data col
+                     "LD50..ug.g.",  #bee data col
+                     "ng/cm2", #unit of graph
+                     "ng/g", #unit of standardization
+                     "",  #subclass
+                     target_classes, #insecticide classes
+                     my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+
+# #surface contact standardized with ng/insect
+# gen_standardized_SSD(tox_data, #beetle data
+#                      bee_data, #bee data (standardization)
+#                      "adult", #lifestage
+#                      "surface contact", #exposure type
+#                      "LC50_ng.cm.2", #beetle data col
+#                      "LD50..ug.g.",  #bee data col
+#                      "ng/cm2", #unit of graph
+#                      "ng/insect", #unit of standardization
+#                      "",  #subclass
+#                      target_classes, #insecticide classes
+#                      my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+
+
+###STANDARDIZED SUBCLASSES
+subclasses <- c("thion", "oxon", "type i", "type ii", "nitro", "cyano")
+
+for(subclass in subclasses){
+  #topical (ng/g) standardized with ng/g
+  gen_standardized_SSD(tox_data, #beetle data
+                       bee_data, #bee data (standardization)
+                       "adult", #lifestage
+                       "topical", #exposure type
+                       "LD50_ng.g.insect", #beetle data col
+                       "LD50..ug.g.",  #bee data col; should stay the same
+                       "ng/g", #unit of graph
+                       "ng/g", #unit of standardization
+                       subclass,  #subclass
+                       target_classes, #insecticide classes
+                       my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+  
+  # #topical (ng/insect) standardized with ng/insect
+  # gen_standardized_SSD(tox_data, #beetle data
+  #                      bee_data, #bee data (standardization)
+  #                      "adult", #lifestage
+  #                      "topical", #exposure type
+  #                      "LD50_ng.insect", #beetle data col
+  #                      "LD50..ug.g.",  #bee data col; should stay the same
+  #                      "ng/insect", #unit of graph
+  #                      "ng/insect", #unit of standardization
+  #                      subclass,  #subclass
+  #                      target_classes, #insecticide classes
+  #                      my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+  
+  #surface contact standardized with ng/g
+  gen_standardized_SSD(tox_data, #beetle data
+                       bee_data, #bee data (standardization)
+                       "adult", #lifestage
+                       "surface contact", #exposure type
+                       "LC50_ng.cm.2", #beetle data col
+                       "LD50..ug.g.",  #bee data col
+                       "ng/cm2", #unit of graph
+                       "ng/g", #unit of standardization
+                       subclass,  #subclass
+                       target_classes, #insecticide classes, 
+                       my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+  
+  # #surface contact standardized with ng/insect
+  # gen_standardized_SSD(tox_data, #beetle data
+  #                      bee_data, #bee data (standardization)
+  #                      "adult", #lifestage
+  #                      "surface contact", #exposure type
+  #                      "LC50_ng.cm.2", #beetle data col
+  #                      "LD50..ug.g.",  #bee data col
+  #                      "ng/cm2", #unit of graph
+  #                      "ng/insect", #unit of standardization
+  #                      subclass,  #subclass
+  #                      target_classes, #insecticide classes
+  #                      my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+}
+
+#STANDARDIZED LARAVE
+#topical (ng/g) standardized with ng/g
+gen_standardized_SSD(tox_data, #beetle data
+                     bee_data, #bee data (standardization)
+                     "larva", #lifestage
+                     "topical", #exposure type
+                     "LD50_ng.g.insect", #beetle data col
+                     "LD50..ug.g.",  #bee data col; should stay the same
+                     "ng/g", #unit of graph
+                     "ng/g", #unit of standardization
+                     "",  #subclass
+                     target_classes, #insecticide classes
+                     my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+
+# #topical (ng/insect) standardized with ng/insect
+# gen_standardized_SSD(tox_data, #beetle data
+#                      bee_data, #bee data (standardization)
+#                      "larva", #lifestage
+#                      "topical", #exposure type
+#                      "LD50_ng.insect", #beetle data col
+#                      "LD50..ug.g.",  #bee data col; should stay the same
+#                      "ng/insect", #unit of graph
+#                      "ng/insect", #unit of standardization
+#                      "",  #subclass
+#                      target_classes, #insecticide classes
+#                      my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+
+#surface contact standardized with ng/g
+gen_standardized_SSD(tox_data, #beetle data
+                     bee_data, #bee data (standardization)
+                     "larva", #lifestage
+                     "surface contact", #exposure type
+                     "LC50_ng.cm.2", #beetle data col
+                     "LD50..ug.g.",  #bee data col
+                     "ng/cm2", #unit of graph
+                     "ng/g", #unit of standardization
+                     "",  #subclass
+                     target_classes, #insecticide classes
+                     my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+
+# #surface contact standardized with ng/insect
+# gen_standardized_SSD(tox_data, #beetle data
+#                      bee_data, #bee data (standardization)
+#                      "larva", #lifestage
+#                      "surface contact", #exposure type
+#                      "LC50_ng.cm.2", #beetle data col
+#                      "LD50..ug.g.",  #bee data col
+#                      "ng/cm2", #unit of graph
+#                      "ng/insect", #unit of standardization
+#                      "",  #subclass
+#                      target_classes, #insecticide classes
+#                      my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+
+for(subclass in subclasses){
+  #topical (ng/g) standardized with ng/g
+  gen_standardized_SSD(tox_data, #beetle data
+                       bee_data, #bee data (standardization)
+                       "larva", #lifestage
+                       "topical", #exposure type
+                       "LD50_ng.g.insect", #beetle data col
+                       "LD50..ug.g.",  #bee data col; should stay the same
+                       "ng/g", #unit of graph
+                       "ng/g", #unit of standardization
+                       subclass,  #subclass
+                       target_classes, #insecticide classes
+                       my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+  
+  # #topical (ng/insect) standardized with ng/insect
+  # gen_standardized_SSD(tox_data, #beetle data
+  #                      bee_data, #bee data (standardization)
+  #                      "larva", #lifestage
+  #                      "topical", #exposure type
+  #                      "LD50_ng.insect", #beetle data col
+  #                      "LD50..ug.g.",  #bee data col; should stay the same
+  #                      "ng/insect", #unit of graph
+  #                      "ng/insect", #unit of standardization
+  #                      subclass,  #subclass
+  #                      target_classes, #insecticide classes
+  #                      my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+  
+  #surface contact standardized with ng/g
+  gen_standardized_SSD(tox_data, #beetle data
+                       bee_data, #bee data (standardization)
+                       "larva", #lifestage
+                       "surface contact", #exposure type
+                       "LC50_ng.cm.2", #beetle data col
+                       "LD50..ug.g.",  #bee data col
+                       "ng/cm2", #unit of graph
+                       "ng/g", #unit of standardization
+                       subclass,  #subclass
+                       target_classes, #insecticide classes, 
+                       my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+  
+  # #surface contact standardized with ng/insect
+  # gen_standardized_SSD(tox_data, #beetle data
+  #                      bee_data, #bee data (standardization)
+  #                      "larva", #lifestage
+  #                      "surface contact", #exposure type
+  #                      "LC50_ng.cm.2", #beetle data col
+  #                      "LD50..ug.g.",  #bee data col
+  #                      "ng/cm2", #unit of graph
+  #                      "ng/insect", #unit of standardization
+  #                      subclass,  #subclass
+  #                      target_classes, #insecticide classes
+  #                      my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder) #plot params
+}
+
+
+#UNSTANDARDIZED COMBINED
+# gen_unstandardized_SSD(tox_data, 
+#                        "adult", 
+#                        "topical", 
+#                        "LD50_ng.g.insect", 
+#                        "ng/g", 
+#                        NA,
+#                        "", 
+#                        target_classes, 
+#                        my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder)
+# 
+# gen_unstandardized_SSD(tox_data, 
+#                        "adult", 
+#                        "topical", 
+#                        "LD50_ng.insect", 
+#                        "ng/insect", 
+#                        NA,
+#                        "", 
+#                        target_classes, 
+#                        my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder)
+# 
+# gen_unstandardized_SSD(tox_data, 
+#                        "adult", 
+#                        "surface contact",
+#                        "LC50_ng.cm.2", #column name
+#                        "ng/cm2", #unit
+#                        NA,
+#                        "", #target subclass
+#                        target_classes, 
+#                        my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder)
+
+#UNSTANDARDIZED SUBCLASSES
+# for(subclass in subclasses){
+#   gen_unstandardized_SSD(tox_data, 
+#                        "adult", 
+#                        "topical", 
+#                        "LD50_ng.g.insect", 
+#                        "ng/g", 
+#                        NA,
+#                        subclass, 
+#                        target_classes, 
+#                        my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder)
+# 
+#   gen_unstandardized_SSD(tox_data, 
+#                        "adult", 
+#                        "topical", 
+#                        "LD50_ng.insect", 
+#                        "ng/insect", 
+#                        NA,
+#                        subclass, 
+#                        target_classes, 
+#                        my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder)
+# 
+#   gen_unstandardized_SSD(tox_data, 
+#                        "adult", 
+#                        "surface contact",
+#                        "LC50_ng.cm.2", #column name
+#                        "ng/cm2", #unit
+#                        NA,
+#                        subclass, #target subclass
+#                        target_classes, 
+#                        my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder)
+# }
+
+#UNSTANDARDIZED LARVAE
+# gen_unstandardized_SSD(tox_data, 
+#                        "larva", 
+#                        "topical", 
+#                        "LD50_ng.g.insect", 
+#                        "ng/g", 
+#                        NA,
+#                        "", 
+#                        target_classes, 
+#                        my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder)
+# 
+# gen_unstandardized_SSD(tox_data, 
+#                        "larva", 
+#                        "topical", 
+#                        "LD50_ng.insect", 
+#                        "ng/insect", 
+#                        NA,
+#                        "", 
+#                        target_classes, 
+#                        my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder)
+# 
+# gen_unstandardized_SSD(tox_data, 
+#                        "larva", 
+#                        "surface contact",
+#                        "LC50_ng.cm.2", #column name
+#                        "ng/cm2", #unit
+#                        NA,
+#                        "", #target subclass
+#                        target_classes, 
+#                        my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder)
+# 
+# for(subclass in subclasses){
+#   gen_unstandardized_SSD(tox_data, 
+#                        "larva", 
+#                        "topical", 
+#                        "LD50_ng.g.insect", 
+#                        "ng/g", 
+#                        NA,
+#                        subclass, 
+#                        target_classes, 
+#                        my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder)
+# 
+#   gen_unstandardized_SSD(tox_data, 
+#                        "larva", 
+#                        "topical", 
+#                        "LD50_ng.insect", 
+#                        "ng/insect", 
+#                        NA,
+#                        subclass, 
+#                        target_classes, 
+#                        my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder)
+# 
+#   gen_unstandardized_SSD(tox_data, 
+#                        "larva", 
+#                        "surface contact",
+#                        "LC50_ng.cm.2", #column name
+#                        "ng/cm2", #unit
+#                        NA,
+#                        subclass, #target subclass
+#                        target_classes, 
+#                        my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, my_output_folder)
+# }
+
+#UNSTANDARDIZED SINGLE AI
+#create new directory for these
+timestamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
+ai_output_folder <- file.path(my_output_folder, paste0("single_ai_output_", timestamp))
+dir.create(ai_output_folder, recursive = TRUE)
+
+target_ais <- list(
+  c("permethrin", "pyrethroid"),
+  c("imidacloprid", "neonicotinoid"),
+  c("malathion", "organophosphate"),
+  c("carbaryl", "carbamate"),
+  c("deltamethrin", "pyrethroid")
+)
+
+for(chem in target_ais){
+  gen_unstandardized_SSD(tox_data %>% filter(chemical == chem[1]), 
+                       "adult", 
+                       "topical", 
+                       "LD50_ng.g.insect", 
+                       "ng/g", 
+                       chem[1],
+                       "", 
+                       c(chem[2]), 
+                       my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, ai_output_folder)
+
+  gen_unstandardized_SSD(tox_data %>% filter(chemical == chem[1]), 
+                         "adult", 
+                         "topical", 
+                         "LD50_ng.insect", 
+                         "ng/insect",
+                         chem[1],
+                         "", 
+                         c(chem[2]), 
+                         my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, ai_output_folder)
+  
+  gen_unstandardized_SSD(tox_data %>% filter(chemical == chem[1]), 
+                       "adult", 
+                       "surface contact",
+                       "LC50_ng.cm.2", #column name
+                       "ng/cm2", #unit
+                       chem[1],
+                       "", #target subclass
+                       c(chem[2]), 
+                       my_min_x, my_max_x, my_width, my_height, my_res, my_min_species, ai_output_folder)
+
+}
+
+```
+

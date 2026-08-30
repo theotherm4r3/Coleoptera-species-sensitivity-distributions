@@ -1,0 +1,754 @@
+---
+title: "SSD Coleoptera and Standard Test Species Comparison"
+output: pdf_document
+---
+
+##Loading Libraries
+
+```{r libraries}
+library(readxl)
+library(writexl)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(gridExtra)
+library(ggrepel)
+library(patchwork)
+library(stringr)
+library(gridExtra)
+library(ggpubr)
+library(patchwork)
+library(ggrepel)
+library(tidytext)
+library(ggh4x)
+library(forcats)
+
+```
+
+##Loading Data and Functions
+
+```{r load-data}
+#data sheet info
+data_path <- "Raw data 1 - Beetle toxicity data.csv"
+
+#standard data
+bee_data_path <- "Raw data 2 - Honeybee, parasitic wasp, ladybird beetle, and ground beetle toxicity data.csv"
+
+#specify output folder
+output_folder <- "C:/Users/marga/OneDrive/Desktop/ENTM_honors/writing/post_thesis_writing/manuscripts/analyses_clean"
+
+#upload data
+tox_data <- read.csv(data_path)
+bee_data <- read.csv(bee_data_path)
+
+#function to get geometric mean
+geo_mean <- function(data){
+  exp(mean(log(data[data > 0]), na.rm = TRUE))
+}
+
+#setting up family color coding
+beetle_families <- c(
+  "Curculionidae",
+  "Coccinellidae",
+  "Chrysomelidae",
+  "Tenebrionidae",
+  "Ptinidae",
+  "Anthribidae",
+  "Bostrichidae",
+  "Bostrychidae",
+  "Bruchidae",
+  "Cerambycidae",
+  "Dermestidae",
+  "Derodontidae",
+  "Nitidulidae",
+  "Silphidae",
+  "Silvanidae",
+  "Staphylinidae"
+)
+
+n <- length(beetle_families)
+
+#make colors for families
+family_colors <- setNames(
+  grDevices::hcl(
+    h = seq(15, 375, length.out = n + 1)[- (n + 1)], #even spacing of colors
+    c = 100,  #high chroma
+    l = rep(c(40, 70), length.out = n) #dark/light alternation
+  ),
+  beetle_families
+)
+
+family_colors[c("Apidae", "Braconidae", "Lumbricidae")] <- "white"
+
+```
+
+## Preprocessing
+
+```{r preprocessing}
+#convert numeric columns to numbers
+tox_data$mean_weight_g<-as.numeric(tox_data$mean_weight_g)
+tox_data$LC50_ng.cm.2<-as.numeric(tox_data$LC50_ng.cm.2)
+tox_data$LD50_ng.insect<-as.numeric(tox_data$LD50_ng.insect)
+tox_data$LD50_ng.g.insect<-as.numeric(tox_data$LD50_ng.g.insect)
+
+#string cleaning
+tox_data <- tox_data %>%
+  mutate(chemical = str_squish(str_to_lower(chemical)))
+tox_data <- tox_data %>%
+  mutate(lifestage = str_squish(str_to_lower(lifestage)))
+tox_data <- tox_data %>%
+  mutate(exposure_type = str_squish(str_to_lower(exposure_type)))
+tox_data <- tox_data %>%
+  mutate(insecticide_class = str_squish(str_to_lower(insecticide_class)))
+tox_data <- tox_data %>%
+  mutate(insecticide_subclass = str_squish(str_to_lower(insecticide_subclass)))
+tox_data <- tox_data %>%
+  mutate(
+    scientific_name = str_squish(str_to_lower(scientific_name)),  
+    scientific_name = str_to_sentence(scientific_name)            
+  )
+tox_data <- tox_data %>%
+  mutate(common_name = str_squish(str_to_lower(common_name)))
+
+#make insecticide_subclass carbamate for carbamates
+tox_data <- tox_data %>%
+  mutate(
+     insecticide_subclass = case_when(
+      insecticide_class == "carbamate" ~ "carbamate",
+      TRUE ~ insecticide_subclass
+    )
+  )
+
+#make new column where all instars == larva
+tox_data$lifestage_updated <- ifelse(tox_data$lifestage == "adult", "adult", "larvae")
+
+#view data
+head(tox_data)
+
+```
+
+## Figure 1 - pie chart of data points per family per class
+
+```{r figure-1}
+
+data_points_per_class <- tox_data %>%
+  group_by(insecticide_class, family) %>%
+  summarise(
+    data_points = n()
+  )
+```
+
+## Data summary
+
+```{r summary}
+#summarize data
+summary(tox_data)
+
+#discussion - comparing to 7 spotted lady beetle
+sc_geomeans <- tox_data %>%
+  filter(exposure_type == "surface contact", lifestage == "adult") %>%
+  filter(scientific_name != "Coccinella septempunctata") %>%
+  drop_na(LC50_ng.cm.2) %>%
+  group_by(chemical) %>%
+  summarise(
+    geomean_LC50 = geo_mean(LC50_ng.cm.2)
+  )
+
+topical_geomeans <- tox_data %>%
+  filter(exposure_type == "topical", lifestage == "adult") %>%
+  filter(scientific_name != "Coccinella septempunctata") %>%
+  drop_na(LD50_ng.g.insect) %>%
+  group_by(chemical) %>%
+   summarise(
+    geomean_LD50 = geo_mean(LD50_ng.g.insect)
+  )
+
+##############################################################
+### RANGES AND MEAN FOR EACH MOA ###
+#get same column header for chemical col ("chemical")
+bee_data2 <- bee_data %>%
+  rename(chemical = Insecticide) 
+
+#inner join will only save rows with insecticide data for both honeybees and beetles
+bee_and_beetle <- inner_join(bee_data2, tox_data %>% filter(lifestage == "adult"), by = "chemical") %>%
+  mutate(
+    bee_LD50_ng_g = LD50..ug.g. * 1000,
+    beetle_LD50_ng_g = LD50_ng.g.insect
+    ) %>%
+  drop_na(bee_LD50_ng_g, beetle_LD50_ng_g) #make sure no rows without data for beetles and bees got through
+
+#get summary of data for each species
+bee_beetle_ranges <- bee_and_beetle %>%
+  group_by(insecticide_class, chemical) %>%
+  summarise(
+    bee_LD50_ng_g = first(bee_LD50_ng_g),  #need to keep one value per chemical for bees
+    beetle_LD50_ng_g = list(beetle_LD50_ng_g), #but all different values for each chemical for beetles
+    .groups = "drop"
+  ) %>%
+  group_by(insecticide_class) %>%
+  summarise(
+    num_insecticides = n_distinct(chemical),
+    bee_min = min(bee_LD50_ng_g, na.rm = TRUE),
+    bee_max = max(bee_LD50_ng_g, na.rm = TRUE),
+    bee_mean = geo_mean(bee_LD50_ng_g), #should be counting each AI value as 1 (so unweighted by the number of beetle values)
+    bee_median = median(bee_LD50_ng_g, na.rm = TRUE),
+    beetle_min = min(unlist(beetle_LD50_ng_g), na.rm = TRUE),
+    beetle_max = max(unlist(beetle_LD50_ng_g), na.rm = TRUE),
+    beetle_mean = geo_mean(unlist(beetle_LD50_ng_g)),  #mean here is not weighted by insecticide
+    beetle_median = median(unlist(beetle_LD50_ng_g), na.rm = TRUE),
+    beetle_div_bee = beetle_mean / bee_mean,
+    bee_range = bee_max - bee_min,
+    beetle_range = beetle_max - beetle_min,
+    .groups = "drop"
+  )
+
+#get summary of data for each species, subclass
+bee_beetle_ranges_subclass <- bee_and_beetle %>%
+  group_by(insecticide_class, chemical, insecticide_subclass) %>%
+  summarise(
+    bee_LD50_ng_g = first(bee_LD50_ng_g),  #need to keep one value per chemical for bees
+    beetle_LD50_ng_g = list(beetle_LD50_ng_g), #but all different values for each chemical for beetles
+    .groups = "drop"
+  ) %>%
+  group_by(insecticide_subclass) %>%
+  summarise(
+    num_insecticides = n_distinct(chemical),
+    bee_min = min(bee_LD50_ng_g, na.rm = TRUE),
+    bee_max = max(bee_LD50_ng_g, na.rm = TRUE),
+    bee_mean = geo_mean(bee_LD50_ng_g), #should be counting each AI value as 1 (so unweighted by the number of beetle values)
+    bee_median = median(bee_LD50_ng_g, na.rm = TRUE),
+    beetle_min = min(unlist(beetle_LD50_ng_g), na.rm = TRUE),
+    beetle_max = max(unlist(beetle_LD50_ng_g), na.rm = TRUE),
+    beetle_mean = geo_mean(unlist(beetle_LD50_ng_g)),  #mean here is not weighted by insecticide
+    beetle_median = median(unlist(beetle_LD50_ng_g), na.rm = TRUE),
+    beetle_div_bee = beetle_mean / bee_mean,
+    bee_range = bee_max - bee_min,
+    beetle_range = beetle_max - beetle_min,
+    .groups = "drop"
+  )
+
+```
+
+##Figure 3: Raw LD50 box and whisker plot for coleoptera and HB
+```{r figure3}
+#######################################################################################################
+#### RAW LD50s  ###
+
+#set colors for bee and beetles (both figures 3 and 4)
+colors <- c("Coleoptera" = "#1e5ee8", "Honeybee" = "#ed2828")
+
+#get beetle data (standard format)
+coleoptera_topical_sensitivity_raw <- bee_and_beetle %>%
+  drop_na(LD50_ng.g.insect) %>%
+  filter(lifestage == "adult", insecticide_class != "diamide") %>% #remove diamides
+  reframe(
+    group = "Coleoptera",
+    species = scientific_name,
+    insecticide_class = insecticide_class,
+    insecticide_subclass = insecticide_subclass,
+    chemical = chemical,
+    LD50_ng_g = LD50_ng.g.insect
+  )%>%
+  drop_na(LD50_ng_g)
+
+#get bee data (standard format)
+bee_topical_sensitivity_raw <- bee_and_beetle %>%
+  filter(insecticide_class != "diamide") %>% #remove diamides
+  reframe(
+    group = "Honeybee",
+    species = "Apis mellifera",
+    insecticide_class = insecticide_class,
+    insecticide_subclass = insecticide_subclass,
+    chemical = chemical,
+    LD50_ng_g = LD50..ug.g. * 1000
+) %>%
+    distinct(chemical, .keep_all = TRUE) %>%
+    drop_na(LD50_ng_g)
+
+#get chemicals in both coleop and bee dataset
+common_chemicals_topical <- intersect(
+  coleoptera_topical_sensitivity_raw$chemical,
+  bee_topical_sensitivity_raw$chemical
+)
+
+#combine bee and coleop dfs as 1 df, 1 row per LD50
+topical_species_sensitivity_combined_raw <- bind_rows(
+  coleoptera_topical_sensitivity_raw %>% filter(chemical %in% common_chemicals_topical),
+  bee_topical_sensitivity_raw %>% filter(chemical %in% common_chemicals_topical)
+)
+
+#plot raw honeybee + coleop data
+figure3 <- ggplot(topical_species_sensitivity_combined_raw %>% filter(insecticide_class != "diamide"),
+       aes(x = group, y = LD50_ng_g, fill = group)) +
+  stat_boxplot(geom ='errorbar', width = 0.25, color = "black") + 
+  geom_boxplot(outlier.shape = NA, alpha = 0.8) +
+  scale_y_log10(breaks = c(1, 10, 100, 1000, 10000, 100000, 1000000, 10000000,100000000)) + #using log scale
+  facet_wrap2(~ insecticide_class, 
+              ncol = 2,
+             scales = "free_x",
+             labeller = labeller(insecticide_class = c(
+              "neonicotinoid" = "Neonicotinoids",
+              "pyrethroid" = "Pyrethroids",
+              "organophosphate" = "Organophosphates",
+              "carbamate" = "Carbamates"
+            ))
+    ) +
+  facetted_pos_scales( #remove x axis labels for top row
+    x = list(
+      "1" = scale_x_discrete(labels = NULL),
+      "2" = scale_x_discrete(labels = NULL)
+    )
+  ) +
+  labs(
+    x = "Species",
+    y = "log LD50 (ng/g insect)",
+    fill = "Species"
+  ) +
+  theme_bw() +
+  theme(
+  axis.text.x = element_text(size = 20, angle = 45, hjust = 1, color = "black"),
+  axis.text.y = element_text(size = 20, color = "black"),
+  axis.title = element_text(size = 24),
+  legend.title = element_text(size = 20),
+  legend.text = element_text(size = 18),
+  strip.background = element_rect(fill = "grey95"),
+  strip.text = element_text(face = "bold", size = 22)
+  ) +  
+  geom_jitter(
+    aes(fill = "black"),
+    width = 0.15,
+    size = 3,
+    alpha = 0.25
+  ) + 
+  scale_fill_manual(values = colors)
+
+figure3
+
+ggsave(
+  "fig3_pre.png",
+  figure3,
+  path = output_folder,
+  width = 20,
+  height = 14,
+  dpi = 300
+)
+
+#as pdf
+ggsave("fig3_pre.pdf", plot = figure3, width = 20, height = 14, useDingbats = FALSE)
+
+fig3_summary_stats_overall <- topical_species_sensitivity_combined_raw %>%
+  group_by(group) %>%
+  summarise(
+    min = min(LD50_ng_g),
+    max = max(LD50_ng_g),
+    orders = log((max/min), base = 10)
+  )
+
+
+fig3_summary_stats_byclass <- topical_species_sensitivity_combined_raw %>%
+  group_by(group, insecticide_class) %>%
+  summarise(
+    min = min(LD50_ng_g),
+    max = max(LD50_ng_g),
+    orders = log((max/min), base = 10),
+    geomean = geo_mean(LD50_ng_g)
+  )
+
+fig3_summary_by_AI <- topical_species_sensitivity_combined_raw %>%
+  group_by(chemical) %>%
+  summarise(
+      coleop_minus_bee = geo_mean(LD50_ng_g[group == "Coleoptera"]) - 
+                       geo_mean(LD50_ng_g[group == "Honeybee"])
+  )
+
+#discussion
+fig3_summary_stats_bysubclass <- topical_species_sensitivity_combined_raw %>%
+  group_by(group, insecticide_subclass) %>%
+  summarise(
+    min = min(LD50_ng_g),
+    max = max(LD50_ng_g),
+    orders = log((max/min), base = 10),
+    geomean = geo_mean(LD50_ng_g)
+  )
+
+```
+
+## Figure 4: Comparison of honeybee and Coleoptera by AI
+```{r figure4}
+#######################################################################################################
+
+#get honeybee data alone to allow ordering based on jus them
+honeybee_values <- topical_species_sensitivity_combined_raw %>%
+  filter(group == "Honeybee") %>%
+  select(group, chemical, insecticide_class, insecticide_subclass, LD50_ng_g) %>%
+  mutate(
+     insecticide_subclass = case_when(
+      insecticide_class == "carbamate" ~ "carbamate",
+      TRUE ~ insecticide_subclass)
+  )
+
+#order chemicals from most to least toxic for honeybees
+ordering <- honeybee_values %>%
+  group_by(insecticide_subclass) %>%
+  arrange(LD50_ng_g) %>%
+  mutate(order = row_number()) %>%
+  ungroup() %>%
+  select(chemical, insecticide_subclass, order)
+
+#get honeybee values in order
+honeybee_values <- honeybee_values %>%
+  left_join(ordering, by = c("chemical", "insecticide_subclass")) %>%
+  mutate(chemical_reordered = reorder_within(chemical, order, insecticide_subclass))
+
+#get beetle values in order
+coleoptera_all_data <- topical_species_sensitivity_combined_raw %>%
+  filter(group == "Coleoptera") %>%
+  left_join(ordering, by = c("chemical", "insecticide_subclass")) %>%
+  mutate(chemical_reordered = reorder_within(chemical, order, insecticide_subclass))
+
+#set subclasses to better names
+coleoptera_all_data$class <- dplyr::case_when(
+  coleoptera_all_data$insecticide_subclass %in% c("thion", "oxon") ~ "Organophosphates",
+  coleoptera_all_data$insecticide_subclass == "carbamate" ~ "Carbamates",
+  coleoptera_all_data$insecticide_subclass %in% c("type i", "type ii") ~ "Pyrethroids",
+  coleoptera_all_data$insecticide_subclass %in% c("nitro", "cyano") ~ "Neonicotinoids"
+)
+
+#set subclasses to better names
+honeybee_values$class <- dplyr::case_when(
+  honeybee_values$insecticide_subclass %in% c("thion", "oxon") ~ "Organophosphates",
+  honeybee_values$insecticide_subclass == "carbamate" ~ "Carbamates",
+  honeybee_values$insecticide_subclass %in% c("type i", "type ii") ~ "Pyrethroids",
+  honeybee_values$insecticide_subclass %in% c("nitro", "cyano") ~ "Neonicotinoids"
+)
+
+#set ordering of classes
+honeybee_values$class <- factor(
+  honeybee_values$class,
+  levels = c("Organophosphates", "Carbamates", "Pyrethroids", "Neonicotinoids")
+)
+
+coleoptera_all_data$class <- factor(
+  coleoptera_all_data$class,
+  levels = c("Organophosphates", "Carbamates", "Pyrethroids", "Neonicotinoids")
+)
+
+#set ordering of subclasses
+honeybee_values$insecticide_subclass <- factor(
+  honeybee_values$insecticide_subclass,
+  levels = c("thion", "oxon", "carbamate", "type i", "type ii", "nitro", "cyano")
+)
+
+coleoptera_all_data$insecticide_subclass <- factor(
+  coleoptera_all_data$insecticide_subclass,
+  levels = c("thion", "oxon", "carbamate", "type i", "type ii", "nitro", "cyano")
+)
+
+#make the group names nicer
+coleoptera_all_data$Species <- "Coleoptera"
+honeybee_values$Species <- "Honeybee"
+
+#box and whisker plot
+figure4 <- ggplot() +
+  geom_boxplot( #beetle box plots
+    data = coleoptera_all_data,
+    aes(
+      x = chemical_reordered,
+      y = LD50_ng_g,
+      group = chemical_reordered,
+      fill = Species
+    ),
+    alpha = 0.8,
+    outlier.shape = NA,
+    staplewidth = 0.5,
+    color = "black"
+  )+
+  scale_y_log10(
+    breaks = 10^(seq(-1, 8)),
+    labels = scales::label_scientific()
+  )+
+  geom_line( #hb line
+    data = honeybee_values,
+    aes(x = chemical_reordered, y = LD50_ng_g, group = 1, color = group),
+    linewidth = 1,
+    alpha = 1
+  ) +
+  geom_point( #hb dots
+    data = honeybee_values,
+    aes(x = chemical_reordered, y = LD50_ng_g, color = group, shape = Species),
+    size = 4,
+    alpha = 1
+  ) +
+  scale_x_reordered() +
+  ggh4x::facet_nested(
+    ~ class + insecticide_subclass,
+    scales = "free_x",
+    space = "free_x",
+    labeller = labeller(
+      insecticide_subclass = c(
+        "thion" = "Thion", 
+        "oxon" = "Oxon", 
+        "carbamate" = "", 
+        "type i" = "Type I", 
+        "type ii" = "Type II", 
+        "nitro" = "Nitro", 
+        "cyano" = "Cyano"
+      )
+    )
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(size = 18, angle = 45, hjust = 1, color = "black"),
+    axis.text.y = element_text(size = 18, color = "black"),
+    axis.title = element_text(size = 18, color = "black"),
+    legend.position = "bottom",
+    strip.text = element_text(size = 18) #for insecticides
+  )+
+labs(
+  x = "Active Ingredient",
+  y = "log LD50 (ng/g insect)"
+ ) +
+  scale_fill_manual(values = colors) + 
+  scale_color_manual(values = colors) 
+
+figure4
+
+ggsave(
+  "fig4_pre.png",
+  figure4,
+  path = output_folder,
+  width = 25,
+  height = 10,
+  dpi = 300
+)
+
+#as pdf
+ggsave("fig4_pre.pdf", plot = figure4, width = 25, height = 10)
+
+#Results paragraph about beetle and HB individual AI diffs
+fig4_AI_difference <- coleoptera_all_data %>% 
+  left_join(honeybee_values, by = "chemical") %>%
+  group_by(insecticide_subclass.x, chemical) %>%
+  summarise(
+    beetle = geo_mean(LD50_ng_g.x),
+    bee = first(LD50_ng_g.y),
+    beetle_div_bee = geo_mean(LD50_ng_g.x) / first(LD50_ng_g.y)
+  )
+  
+
+```
+
+##Figure S1-4: Raw LD50 box and whisker plot for coleoptera and aphidius
+```{r figureS1-4}
+#######################################################################################################
+# raw LC50s
+
+#set colors for bee and aphidius
+colors <- c("Coleoptera" = "#1e5ee8", "Aphidius" = "#e69500")
+
+bee_data2 <- bee_data %>% #note aphidius and bee data on same sheet
+  rename(chemical = Insecticide) 
+
+#inner join will only save rows with insecticide data for both aphidius and beetles
+aphidius_and_beetle <- inner_join(bee_data2, tox_data %>% filter(lifestage == "adult"), by = "chemical") %>%
+  mutate(
+    aphidius_LC50_ng_cm2 = LR50..mg.cm2. * 1000000, #convert mg/cm2 to ng/cm2
+    beetle_LC50_ng_cm2 = LC50_ng.cm.2
+    ) %>%
+  drop_na(aphidius_LC50_ng_cm2, beetle_LC50_ng_cm2) #make sure no rows without data for beetles and bees got through
+
+#get beetle data (standard format)
+coleoptera_sc_sensitivity_raw <- aphidius_and_beetle %>%
+  drop_na(beetle_LC50_ng_cm2) %>%
+  filter(lifestage == "adult", insecticide_class != "diamide") %>% #remove diamides
+  reframe(
+    group = "Coleoptera",
+    species = scientific_name,
+    insecticide_class = insecticide_class,
+    insecticide_subclass = insecticide_subclass,
+    chemical = chemical,
+    LC50_ng_cm2 = beetle_LC50_ng_cm2
+  )
+
+#get aphidius data (standard format)
+aphidius_sc_sensitivity_raw <- aphidius_and_beetle %>%
+    filter(insecticide_class != "diamide") %>% #remove diamides
+  reframe(
+    group = "Aphidius",
+    species = "Aphidius rhopalosiphi",
+    insecticide_class = insecticide_class,
+    insecticide_subclass = insecticide_subclass,
+    chemical = chemical,
+    LC50_ng_cm2 = aphidius_LC50_ng_cm2
+) %>%
+    distinct(chemical, .keep_all = TRUE) %>%
+    drop_na(LC50_ng_cm2)
+
+#get chemicals in both coleop and bee dataset
+common_chemicals_sc <- intersect(
+  coleoptera_topical_sensitivity_raw$chemical,
+  bee_topical_sensitivity_raw$chemical
+)
+
+#combine bee and coleop dfs as 1 df, 1 row per LD50
+sc_species_sensitivity_combined_raw <- bind_rows(
+  coleoptera_sc_sensitivity_raw %>% filter(chemical %in% common_chemicals_topical),
+  aphidius_sc_sensitivity_raw %>% filter(chemical %in% common_chemicals_topical)
+)
+
+#get aphidius data alone to allow ordering based on jus them
+aphidius_values <- sc_species_sensitivity_combined_raw %>%
+  filter(group == "Aphidius") %>%
+  select(group, chemical, insecticide_class, insecticide_subclass, LC50_ng_cm2) %>%
+  mutate(
+     insecticide_subclass = case_when(
+      insecticide_class == "carbamate" ~ "carbamate",
+      TRUE ~ insecticide_subclass)
+  )
+
+#order chemicals from most to least toxic for honeybees
+ordering <- aphidius_values %>%
+  group_by(insecticide_subclass) %>%
+  arrange(LC50_ng_cm2) %>%
+  mutate(order = row_number()) %>%
+  ungroup() %>%
+  select(chemical, insecticide_subclass, order)
+
+#get aphidius values in order
+aphidius_values <- aphidius_values %>%
+  left_join(ordering, by = c("chemical", "insecticide_subclass")) %>%
+  mutate(chemical_reordered = reorder_within(chemical, order, insecticide_subclass))
+
+#get beetle values in order
+coleoptera_sc_data <- sc_species_sensitivity_combined_raw %>%
+  filter(group == "Coleoptera") %>%
+  left_join(ordering, by = c("chemical", "insecticide_subclass")) %>%
+  mutate(chemical_reordered = reorder_within(chemical, order, insecticide_subclass))
+
+#set subclasses to better names
+coleoptera_sc_data$class <- dplyr::case_when(
+  coleoptera_sc_data$insecticide_subclass %in% c("thion", "oxon") ~ "Organophosphates",
+  coleoptera_sc_data$insecticide_subclass == "carbamate" ~ "Carbamates",
+  coleoptera_sc_data$insecticide_subclass %in% c("type i", "type ii") ~ "Pyrethroids",
+  coleoptera_sc_data$insecticide_subclass %in% c("nitro", "cyano") ~ "Neonicotinoids"
+)
+
+#set subclasses to better names
+aphidius_values$class <- dplyr::case_when(
+  aphidius_values$insecticide_subclass %in% c("thion", "oxon") ~ "Organophosphates",
+  aphidius_values$insecticide_subclass == "carbamate" ~ "Carbamates",
+  aphidius_values$insecticide_subclass %in% c("type i", "type ii") ~ "Pyrethroids",
+  aphidius_values$insecticide_subclass %in% c("nitro", "cyano") ~ "Neonicotinoids"
+)
+
+#set ordering of classes
+aphidius_values$class <- factor(
+  aphidius_values$class,
+  levels = c("Organophosphates", "Carbamates", "Pyrethroids", "Neonicotinoids")
+)
+
+coleoptera_sc_data$class <- factor(
+  coleoptera_sc_data$class,
+  levels = c("Organophosphates", "Carbamates", "Pyrethroids", "Neonicotinoids")
+)
+
+#set ordering of subclasses
+aphidius_values$insecticide_subclass <- factor(
+  aphidius_values$insecticide_subclass,
+  levels = c("thion", "oxon", "carbamate", "type i", "type ii", "nitro", "cyano")
+)
+
+coleoptera_sc_data$insecticide_subclass <- factor(
+  coleoptera_sc_data$insecticide_subclass,
+  levels = c("thion", "oxon", "carbamate", "type i", "type ii", "nitro", "cyano")
+)
+
+#make the group names nicer
+coleoptera_sc_data$Species <- "Coleoptera"
+aphidius_values$Species <- "Aphidius"
+
+#box and whisker plot
+figureS1_4 <- ggplot() +
+  geom_boxplot( #beetle box plots
+    data = coleoptera_sc_data,
+    aes(
+      x = chemical_reordered,
+      y = LC50_ng_cm2,
+      group = chemical_reordered,
+      fill = Species
+    ),
+    alpha = 0.8,
+    outlier.shape = NA,
+    staplewidth = 0.5,
+    color = "black"
+  )+
+  scale_y_log10(
+    breaks = 10^(seq(-1, 8)),
+    labels = scales::label_scientific()
+  )+
+  geom_line( #aphidius line
+    data = aphidius_values,
+    aes(x = chemical_reordered, y = LC50_ng_cm2, group = 1, color = group),
+    linewidth = 1,
+    alpha = 1
+  ) +
+  geom_point( #aphidius dots
+    data = aphidius_values,
+    aes(x = chemical_reordered, y = LC50_ng_cm2, color = group, shape = Species),
+    size = 4,
+    alpha = 1
+  ) +
+  scale_x_reordered() +
+  ggh4x::facet_nested(
+    ~ class + insecticide_subclass,
+    scales = "free_x",
+    space = "free_x",
+    labeller = labeller(
+      insecticide_subclass = c(
+        "thion" = "Thion", 
+        "oxon" = "Oxon", 
+        "carbamate" = "", 
+        "type i" = "Type I", 
+        "type ii" = "Type II", 
+        "nitro" = "Nitro", 
+        "cyano" = "Cyano"
+      )
+    )
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(size = 18, angle = 45, hjust = 1, color = "black"),
+    axis.text.y = element_text(size = 18, color = "black"),
+    axis.title = element_text(size = 18, color = "black"),
+    legend.position = "bottom",
+    strip.text = element_text(size = 18) #for insecticides
+  )+
+labs(
+  x = "Active Ingredient",
+  y = "log LC50 (ng/cm2)"
+ ) +
+  scale_fill_manual(values = colors) + 
+  scale_color_manual(values = colors) 
+
+figureS1_4
+
+ggsave(
+  "figS1_4_pre.png",
+  figureS1_4,
+  path = output_folder,
+  width = 25,
+  height = 10,
+  dpi = 1200
+)
+
+ggsave("figS1_4_pre.pdf", plot = figureS1_4, width = 25, height = 10)
+
+#discussion
+beetle_summary_aphidius <- coleoptera_sc_data %>%
+  group_by(group, chemical) %>%
+  summarise(
+    class = first(insecticide_subclass),
+    geomean = geo_mean(LC50_ng_cm2)
+  )
+
+```

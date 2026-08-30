@@ -1,0 +1,313 @@
+---
+title: "Summary Statistics"
+output:
+  html_document:
+    df_print: paged
+---
+
+##Loading Libraries
+
+```{r libraries}
+library(readxl)
+library(writexl)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(gridExtra)
+library(ggrepel)
+library(patchwork)
+library(ssdtools)
+library(openxlsx)
+library(patchwork)
+library(ggpubr)
+library(stringr)
+
+```
+
+##Helper Functions
+
+```{r helper-functions}
+#function to get geometric mean
+geo_mean <- function(data){
+  exp(mean(log(data[data > 0]), na.rm = TRUE))
+}
+
+#setting up family color coding
+beetle_families <- c(
+  "Curculionidae",
+  "Coccinellidae",
+  "Chrysomelidae",
+  "Tenebrionidae",
+  "Ptinidae",
+  "Anthribidae",
+  "Bostrichidae",
+  "Bostrychidae",
+  "Bruchidae",
+  "Cerambycidae",
+  "Dermestidae",
+  "Derodontidae",
+  "Nitidulidae",
+  "Silphidae",
+  "Silvanidae",
+  "Staphylinidae"
+)
+
+n <- length(beetle_families)
+
+```
+
+##Preparing Data
+```{r load-data}
+#data sheet info
+tox_data_path <- "Raw data 1 - Beetle toxicity data.csv"
+bee_data_path <- "Raw data 2 - Honeybee, parasitic wasp, ladybird beetle, and ground beetle toxicity data.csv"
+
+#upload data
+tox_data <- read.csv(tox_data_path)
+bee_data <- read.csv(bee_data_path)
+
+#convert numeric columns to numbers
+tox_data$mean_weight_g<-as.numeric(tox_data$mean_weight_g)
+tox_data$LC50_ng.cm.2<-as.numeric(tox_data$LC50_ng.cm.2)
+tox_data$LD50_ng.insect<-as.numeric(tox_data$LD50_ng.insect)
+tox_data$LD50_ng.g.insect<-as.numeric(tox_data$LD50_ng.g.insect)
+
+bee_data$LD50..ug.g.<-as.numeric(bee_data$LD50..ug.g.)
+
+#clean/standardize strings
+tox_data <- tox_data %>%
+  mutate(chemical = str_squish(str_to_lower(chemical)))
+bee_data <- bee_data %>%
+  mutate(Insecticide = str_squish(str_to_lower(Insecticide)))
+tox_data <- tox_data %>%
+  mutate(lifestage = str_squish(str_to_lower(lifestage)))
+tox_data <- tox_data %>%
+  mutate(exposure_type = str_squish(str_to_lower(exposure_type)))
+tox_data <- tox_data %>%
+  mutate(insecticide_class = str_squish(str_to_lower(insecticide_class)))
+tox_data <- tox_data %>%
+  mutate(insecticide_subclass = str_squish(str_to_lower(insecticide_subclass)))
+tox_data <- tox_data %>%
+  mutate(
+    scientific_name = str_squish(str_to_lower(scientific_name)),  
+    scientific_name = str_to_sentence(scientific_name)            
+  )
+tox_data <- tox_data %>%
+  mutate(common_name = str_squish(str_to_lower(common_name)))
+
+#add new col for non-adult --> larva
+tox_data <- tox_data %>%
+  mutate(lifestage_updated = if_else(lifestage == "adult",
+                                     "adult",
+                                     "larva"))
+```
+
+##Table 1: Get data summary statistics for overall dataset
+
+```{r load-data}
+#view data
+head(tox_data)
+head(bee_data)
+
+#summarize data
+summary(tox_data)
+summary(bee_data)
+
+
+#TABLE 1
+#Get species and chemicals per insecticide class
+num_species_per_class <- tox_data %>%
+  group_by(insecticide_class, exposure_type) %>%
+  summarise(
+    num_species = n_distinct(scientific_name),
+    num_ais = n_distinct(chemical)
+  )
+num_species_per_class
+
+#Get chemicals per insecticide subclass
+num_chem_per_subclass <- tox_data %>%
+  group_by(insecticide_subclass, exposure_type) %>%
+  summarise(
+    num_ais = n_distinct(chemical)
+  )
+num_chem_per_subclass
+
+#get number species and chemicals per exposure type
+num_species_per_exposure <- tox_data %>%
+  group_by(exposure_type) %>%
+  summarise(
+    num_species = n_distinct(scientific_name),
+    num_ais = n_distinct(chemical)
+  )
+num_species_per_exposure
+
+#get number values per exposure type, class, and lifestage
+num_points <- tox_data %>%
+  group_by(exposure_type, insecticide_class, lifestage_updated) %>%
+  summarise(
+    num_points = n()
+  )
+num_points
+
+#get number values per exposure type and lifestage
+num_points_total <- tox_data %>%
+  group_by(exposure_type, lifestage_updated) %>%
+  summarise(
+    num_points = n()
+  )
+num_points_total
+
+```
+
+##Results: Study Selection and Methodology
+
+```{r load-data}
+num_studies <- tox_data %>% 
+  summarise(unique_refs = n_distinct(reference_APA7))
+num_studies
+
+studies_per_exposre <- tox_data %>%
+  group_by(exposure_type) %>%
+  summarise(
+    num_studies = n_distinct(reference_APA7)
+  )
+
+solvents <- tox_data %>%
+  group_by(exposure_type, control_solvent) %>%
+  summarise(
+    num_studies = n_distinct(reference_APA7),
+    num_data_points = n()
+  )
+
+surface_matrices <- tox_data %>%
+  filter(exposure_type == "surface contact") %>%
+  group_by(surface_matrix) %>%
+  summarise(
+    num_studies = n_distinct(reference_APA7),
+    num_data_points = n()
+  )
+
+lifestage <- tox_data %>%
+  group_by(lifestage_updated) %>%
+  summarise(
+    num_data_points = n()
+  )
+
+instars <- tox_data %>%
+  filter(lifestage_updated == "larva") %>%
+  mutate(total = n()) %>%
+  group_by(lifestage) %>%
+  summarise(
+    num_data_points = n(),
+    percent_data_point = n()/first(total)
+  )
+
+topical_exposure_duration <- tox_data %>%
+  filter(exposure_type == "topical") %>% 
+  mutate(total = n()) %>%
+  group_by(time_to_lethality_count_hr) %>%
+  summarise(
+    num_data_points = n(),
+    percent = n() / first(total),
+    total = first(total),
+    num_studies = n_distinct(reference_APA7)
+  )
+  
+sc_exposure_duration <- tox_data %>%
+  filter(exposure_type == "surface contact") %>% 
+  mutate(total = n()) %>%
+  group_by(time_to_lethality_count_hr) %>%
+  summarise(
+    num_data_points = n(),
+    percent = n() / first(total),
+    total = first(total),
+    num_studies = n_distinct(reference_APA7)
+  )
+
+unknown_duration <- tox_data %>%
+  group_by(time_to_lethality_count_hr) %>%
+  summarise(
+    num_data_points = n(),
+    num_studies = n_distinct(reference_APA7)
+  )
+
+```
+
+##Results: Coleopteran toxicity data
+
+```{r load-data}
+
+families <- tox_data %>%
+  mutate(total = n()) %>%
+  group_by(family) %>%
+  summarise(
+    percent_species = n() / first(total),
+    num_data_points = n(),
+    total = first(total),
+  )
+
+
+species <- tox_data %>%
+  mutate(total = n()) %>%
+  group_by(scientific_name) %>%
+  summarise(
+    family = first(family),
+    percent_species = n() / first(total),
+    num_data_points = n(),
+    total = first(total),
+  )
+
+family_by_insecticide_class <- tox_data %>%
+  group_by(insecticide_class, family) %>%
+  summarise(
+    num_data_points = n()
+  )
+ 
+
+species_by_insecticide_class <- tox_data %>%
+  group_by(insecticide_class) %>%
+  summarise(
+    num_species = n_distinct(scientific_name)
+  )
+
+nontarget <- tox_data %>%
+  group_by(pest_beneficial) %>%
+  summarise(num_data_points = n())
+
+nontarget_species <- tox_data %>%
+  filter(pest_beneficial == "beneficial") %>%
+  group_by(scientific_name) %>%
+  summarise(
+    data_points = n()
+  )
+
+insecticides <- tox_data %>%
+  group_by(insecticide_class) %>%
+  summarise(
+    num_AIs = n_distinct(chemical)
+  )
+
+insecticide_frequency <- tox_data %>%
+  group_by(insecticide_class, chemical) %>%
+  summarise(
+    num_data_points = n()
+  )
+
+```
+
+##Discussion: coleoptera comparison
+
+```{r load-data}
+
+#OP larva vs adult
+summary <- tox_data %>%
+  filter(insecticide_class == "organophosphate") %>%
+  group_by(
+    lifestage_updated, scientific_name, chemical
+  ) %>%
+  drop_na(LD50_ng.g.insect) %>%
+  summarise(
+    geomean = geo_mean(LD50_ng.g.insect)
+  )
+
+```
